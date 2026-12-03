@@ -481,7 +481,26 @@ fn desktop_client_pairs_with_certificate_proofs_and_synchronizes_both_directions
         server.receive(Duration::from_secs(3))?.image.as_deref(),
         Some(image.as_str())
     );
-    let image = server.publish_image()?;
+    {
+        let mut state = server.state.lock().map_err(|_| "lock")?;
+        let seq = state.seq;
+        state.capture_clipboard(None, Some(include_bytes!("../../../../assets/logo.png")));
+        assert_eq!(
+            state.seq, seq,
+            "Rewriting the received image must not send a new event"
+        );
+        assert_eq!(
+            state
+                .journal
+                .latest
+                .as_ref()
+                .and_then(|clip| clip.image.as_ref()),
+            Some(&image)
+        );
+    }
+    let image = server.publish_image_bytes(include_bytes!(
+        "../../../../core/sync/tests/images/sample.webp"
+    ))?;
     assert_eq!(
         client.receive(Duration::from_secs(3))?.image.as_deref(),
         Some(image.as_str())
@@ -643,12 +662,18 @@ fn android_emulator_bidirectional_clipboard() -> Result<()> {
                         "Original image bytes changed in Android clipboard roundtrip"
                     );
                 } else {
-                    let png = crate::clipboard_image::decode(
+                    let jpeg = crate::clipboard_image::decode(
                         clip.image.as_deref().ok_or("phone sent no image")?,
                     )
-                    .ok_or("invalid phone PNG")?;
-                    let dib = crate::clipboard_image::to_dib(&png).ok_or("PNG decode")?;
-                    assert_eq!(&dib[124..], &[0, 0, 255, 255, 255, 0, 0, 255]);
+                    .ok_or("invalid phone image")?;
+                    assert_eq!(crate::clipboard_image::mime_type(&jpeg), Some("image/jpeg"));
+                    let dib = crate::clipboard_image::to_dib(&jpeg).ok_or("JPEG decode")?;
+                    assert_eq!(dib.len(), 132);
+                    for (actual, expected) in
+                        dib[124..].iter().zip([0, 0, 255, 255, 255, 0, 0, 255])
+                    {
+                        assert!(actual.abs_diff(expected) < 16);
+                    }
                 }
                 if original_index < originals.len() {
                     expected_original =

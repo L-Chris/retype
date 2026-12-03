@@ -73,6 +73,15 @@ class LanClipboardTest {
         assertEquals(mime, context.contentResolver.getType(original))
         val before = context.contentResolver.openInputStream(original)!!.use { it.readBytes() }
         assertTrue(before.isNotEmpty())
+        val sequence = prefs.getLong("seq", 0)
+        instrumentation.runOnMainSync {
+          val clipboard = context.getSystemService(ClipboardManager::class.java)
+          clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "External bridge", original))
+        }
+        // Repeated bytes keep the original event. A later deliberate re-copy goes through.
+        delay(3_500)
+        assertEquals(sequence, prefs.getLong("seq", 0))
+        assertEquals(original, lan.pasteImage())
         instrumentation.runOnMainSync {
           val clipboard = context.getSystemService(ClipboardManager::class.java)
           assertTrue(clipboard.primaryClip!!.description.hasMimeType(mime))

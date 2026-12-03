@@ -109,6 +109,29 @@ struct State {
     attempts: u8,
     target: Option<String>,
 }
+impl State {
+    fn capture_clipboard(&mut self, text: Option<&str>, image: Option<&[u8]>) {
+        let sequence = self.seq.saturating_add(1);
+        let encoded = image.and_then(crate::clipboard_image::encode);
+        let text = text.unwrap_or_default();
+        if !self.config.enabled
+            || (encoded.is_none()
+                && (text.is_empty()
+                    || text.len() > crate::clipboard_protocol::MAX_TEXT
+                    || text.contains('\0')))
+        {
+            self.journal.latest = None;
+            return;
+        }
+        if let Some(clip) =
+            self.journal
+                .local_content(&self.config.id, sequence, text.to_owned(), encoded, now())
+        {
+            self.seq = sequence;
+            broadcast(self, &clip);
+        }
+    }
+}
 struct SessionGuard<'a> {
     state: &'a Mutex<State>,
     peer: Option<String>,
@@ -300,25 +323,17 @@ fn clipboard_loop(incoming: Mailbox, stop: &AtomicBool, shared: &Mutex<State>) {
             if let Ok(mut pending) = incoming.lock() {
                 pending.take();
             }
+            let bytes = usize::try_from(count)
+                .ok()
+                .and_then(|len| buffer.get(..len));
             if let Ok(mut state) = shared.lock() {
-                state.journal.latest = None;
-            }
-            if enabled && count > 0 && (count as usize) <= buffer.len() {
-                let bytes = &buffer[..count as usize];
-                if let Ok(mut state) = shared.lock() {
-                    state.seq = state.seq.saturating_add(1);
-                    let seq = state.seq;
-                    let id = state.config.id.clone();
-                    let clip = if image {
-                        state.journal.local_image(&id, seq, bytes, now())
-                    } else {
-                        std::str::from_utf8(bytes)
-                            .ok()
-                            .and_then(|text| state.journal.local(&id, seq, text.into(), now()))
-                    };
-                    if let Some(clip) = clip {
-                        broadcast(&mut state, &clip);
-                    }
+                if image {
+                    state.capture_clipboard(None, bytes);
+                } else {
+                    state.capture_clipboard(
+                        bytes.and_then(|data| std::str::from_utf8(data).ok()),
+                        None,
+                    );
                 }
             }
         }
@@ -1253,15 +1268,15 @@ fn clipboard_loop(incoming: Mailbox, stop: &AtomicBool, shared: &Mutex<State>) {
             }
             if let Some((mut sequence, started)) = pending_read {
                 if started.elapsed() > Duration::from_secs(3) {
+                    if let Ok(mut state) = shared.lock() {
+                        state.journal.latest = None;
+                    }
                     pending_read = None;
                     pending_write = None;
                     prepared_write = None;
                 } else {
                     // Never wait for synchronization state while holding the
                     // clipboard. A local copy invalidates pending remote writes.
-                    if let Ok(mut state) = shared.lock() {
-                        state.journal.latest = None;
-                    }
                     if let Ok(mut pending) = incoming.lock() {
                         pending.take();
                     }
@@ -1336,21 +1351,7 @@ fn clipboard_loop(incoming: Mailbox, stop: &AtomicBool, shared: &Mutex<State>) {
                         if !stale && sequence == GetClipboardSequenceNumber() {
                             last_sequence = sequence;
                             if let Ok(mut state) = shared.lock() {
-                                if state.config.enabled {
-                                    state.seq = state.seq.saturating_add(1);
-                                    let seq = state.seq;
-                                    let id = state.config.id.clone();
-                                    let clip = if let Some(bytes) = encoded_image {
-                                        state.journal.local_image(&id, seq, &bytes, now())
-                                    } else {
-                                        text.and_then(|text| {
-                                            state.journal.local(&id, seq, text, now())
-                                        })
-                                    };
-                                    if let Some(clip) = clip {
-                                        broadcast(&mut state, &clip);
-                                    }
-                                }
+                                state.capture_clipboard(text.as_deref(), encoded_image.as_deref());
                             }
                         }
                         pending_read = None;

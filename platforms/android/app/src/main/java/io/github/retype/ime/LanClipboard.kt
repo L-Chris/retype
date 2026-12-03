@@ -522,9 +522,12 @@ class LanClipboard private constructor(private val context: Context) {
         Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
     if (ime?.startsWith("${context.packageName}/") != true) return
     try {
-      val clip = clipboard.primaryClip ?: return
+      val clip = clipboard.primaryClip
+      if (clip == null || clip.itemCount == 0) {
+        synchronized(gate) { clearCapture(++captureGeneration) }
+        return
+      }
       val sensitive = clip.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
-      if (clip.itemCount == 0) return
       val item = clip.getItemAt(0)
       val uri = item.uri
       val image = uri != null && (clip.description.hasMimeType("image/*") || context.contentResolver.getType(uri)?.startsWith("image/") == true)
@@ -532,24 +535,33 @@ class LanClipboard private constructor(private val context: Context) {
       val generation = synchronized(gate) {
         if (clip.description.label?.toString() == "retype" &&
             (if (image) appliedImage == uri else appliedText == text)) return
-        captureGeneration++
-        latest = null
-        broadcast(null)
-        protocol("clear")
-        captureGeneration
+        ++captureGeneration
       }
-      update { it.copy(text = null, image = null) }
-      if (sensitive) return
+      if (sensitive || (!image && (text.isEmpty() || text.contains('\u0000') || text.toByteArray().size > MAX_TEXT))) {
+        clearCapture(generation)
+        return
+      }
       scope.launch {
-        val bytes = if (image) readImage(uri!!) ?: return@launch else null
-        if (!image && (text.isEmpty() || text.contains('\u0000') || text.toByteArray().size > MAX_TEXT)) return@launch
+        val bytes = if (image) readImage(uri) else null
+        if (image && bytes == null) {
+          clearCapture(generation)
+          return@launch
+        }
+        val encoded = bytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
         synchronized(gate) {
           if (!mutable.value.enabled || captureGeneration != generation) return@synchronized
-          sequence++
+          val next = sequence + 1
           val event = protocol("local") {
-            it.put("origin", id).put("seq", sequence).put("text", text)
-            if (bytes != null) it.put("image", Base64.encodeToString(bytes, Base64.NO_WRAP))
-          }.optJSONObject("event") ?: return@synchronized
+            it.put("origin", id).put("seq", next).put("text", text)
+            if (encoded != null) it.put("image", encoded)
+          }.optJSONObject("event")
+          if (event == null) {
+            // An unchanged capture keeps the original event and its pending recipients.
+            if (encoded != null && latest?.optString("image") != encoded && imageInfo(encoded) == null) clearCapture(generation)
+            return@synchronized
+          }
+          sequence = next
+          update { it.copy(text = null, image = null) }
           latest = event
           broadcast(event)
           prefs.edit().putLong("seq", sequence).apply()
@@ -557,6 +569,15 @@ class LanClipboard private constructor(private val context: Context) {
       }
     } catch (_: SecurityException) {
       /* Another IME is active. */
+    }
+  }
+
+  private fun clearCapture(generation: Long) = synchronized(gate) {
+    if (captureGeneration == generation) {
+      latest = null
+      broadcast(null)
+      protocol("clear")
+      update { it.copy(text = null, image = null) }
     }
   }
 
@@ -573,7 +594,7 @@ class LanClipboard private constructor(private val context: Context) {
       out.toByteArray()
     } ?: return null
     if (bytes.size > MAX_IMAGE) return null
-    // The shared protocol validates the encoded bytes and pixel bounds without re-encoding.
+    // The shared protocol checks pixel bounds and handles opaque PNG conversion.
     bytes
   }.getOrNull()
 
@@ -584,7 +605,7 @@ class LanClipboard private constructor(private val context: Context) {
     val bytes = if (!event.isNull("image")) Base64.decode(event.getString("image"), Base64.NO_WRAP) else null
     val text = if (bytes == null) event.getString("text") else null
     val mime = if (bytes != null) imageInfo(event.getString("image"))?.getString("mime") ?: return else null
-    synchronized(gate) {
+    val generation = synchronized(gate) {
       if (!current(source)) return
       if (!protocol("accept", now) { it.put("event", event) }.getBoolean("accepted")) return
       captureGeneration++ // A pending local image conversion must not overtake this event.
@@ -595,10 +616,11 @@ class LanClipboard private constructor(private val context: Context) {
       synchronized(control) {
         connections.values.filter { it.incoming && it !== source }.forEach { it.outgoing.set(event) }
       }
+      captureGeneration
     }
     main.post {
       synchronized(gate) {
-        if (!mutable.value.enabled || latest !== event) return@post
+        if (!mutable.value.enabled || latest !== event || captureGeneration != generation) return@post
         try {
           if (bytes != null) {
             val uri = ClipboardImageProvider.publish(context, bytes, mime!!)

@@ -1,6 +1,7 @@
 //! Original encoded image bytes and bounded Windows DIB conversion. No clipboard or disk access.
 use crate::clipboard_protocol::{MAX_IMAGE, MAX_PIXELS};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use image::ImageDecoder;
 use std::io::Cursor;
 
 pub const MIME_TYPES: &[&str] = &[
@@ -83,6 +84,48 @@ pub fn decode(encoded: &str) -> Option<Vec<u8>> {
     dimensions(&bytes)?;
     Some(bytes)
 }
+// Retain PNG bytes for animation, transparency and images outside JPEG's limits.
+pub(crate) fn opaque_png_as_jpeg(encoded: &str) -> Option<String> {
+    // Check the base64 PNG signature before allocating or decoding any other format.
+    if !encoded.starts_with("iVBORw0KGg") || encoded.len() > MAX_IMAGE.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    if bytes.len() > MAX_IMAGE {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    limits.max_image_width = Some(u16::MAX.into());
+    limits.max_image_height = Some(u16::MAX.into());
+    let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits).ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS || decoder.is_apng().ok()? {
+        return None;
+    }
+    let image = image::DynamicImage::from_decoder(decoder).ok()?;
+    if image.has_alpha() {
+        let color = image.color();
+        let stride = color.bytes_per_pixel() as usize;
+        let alpha_bytes = stride / color.channel_count() as usize;
+        if image.as_bytes().chunks_exact(stride).any(|pixel| {
+            pixel[stride - alpha_bytes..]
+                .iter()
+                .any(|&byte| byte != 255)
+        }) {
+            return None;
+        }
+    }
+    let jpeg = rgb_jpeg(width, height, image.into_rgb8().as_raw())?;
+    Some(STANDARD.encode(jpeg))
+}
+fn rgb_jpeg(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+        .encode(pixels, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    (jpeg.len() <= MAX_IMAGE).then_some(jpeg)
+}
 fn rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     {
@@ -143,21 +186,26 @@ pub fn from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     let pixel_bytes = bits as usize / 8;
     let stride = (width * pixel_bytes).div_ceil(4) * 4;
     let pixels = dib.get(offset..offset.checked_add(stride.checked_mul(height)?)?)?;
-    let mut rgba = vec![0; width * height * 4];
+    // With an explicit alpha mask all 32 bits are pixel data (no row padding).
+    let transparent = alpha && pixels.chunks_exact(4).any(|pixel| pixel[3] != 255);
+    let use_png = transparent || width > u16::MAX as usize || height > u16::MAX as usize;
+    let channels = if use_png { 4 } else { 3 };
+    let mut output = vec![0; width * height * channels];
     for y in 0..height {
         let source_y = if signed_height < 0 { y } else { height - 1 - y };
         for x in 0..width {
             let s = source_y * stride + x * pixel_bytes;
-            let d = (y * width + x) * 4;
-            rgba[d..d + 4].copy_from_slice(&[
-                pixels[s + 2],
-                pixels[s + 1],
-                pixels[s],
-                if alpha { pixels[s + 3] } else { 255 },
-            ]);
+            let d = (y * width + x) * channels;
+            output[d..d + 3].copy_from_slice(&[pixels[s + 2], pixels[s + 1], pixels[s]]);
+            if use_png {
+                output[d + 3] = if alpha { pixels[s + 3] } else { 255 };
+            }
         }
     }
-    rgba_png(width as u32, height as u32, &rgba)
+    if use_png {
+        return rgba_png(width as u32, height as u32, &output);
+    }
+    rgb_jpeg(width as u32, height as u32, &output)
 }
 /// Add a bitmap representation for Windows apps while retaining the original encoded format.
 /// Animated sources remain intact in the original format; this fallback uses their first frame.
@@ -220,9 +268,81 @@ mod tests {
                 Some(bytes.clone())
             );
             let dib = to_dib(&bytes).ok_or(format!("DIB fallback for {mime}"))?;
-            assert_eq!(dimensions(&from_dib(&dib).ok_or("DIB")?), Some((2, 1)));
+            let opaque = from_dib(&dib).ok_or("DIB")?;
+            assert_eq!(mime_type(&opaque), Some("image/jpeg"));
+            assert_eq!(dimensions(&opaque), Some((2, 1)));
         }
         Ok(())
+    }
+    #[test]
+    fn local_copies_convert_only_opaque_static_pngs() {
+        use crate::clipboard_protocol::Journal;
+        let mut journal = Journal::default();
+        let id = "a".repeat(32);
+        let opaque = rgba_png(2, 1, &[6, 7, 8, 255, 1, 2, 3, 255]).unwrap();
+        let clip = journal.local_image(&id, 1, &opaque, 1000).unwrap();
+        let jpeg = decode(clip.image.as_ref().unwrap()).unwrap();
+        assert_eq!(mime_type(&jpeg), Some("image/jpeg"));
+        assert_eq!(dimensions(&jpeg), Some((2, 1)));
+        assert!(journal.local_image(&id, 2, &opaque, 1001).is_none());
+        assert!(journal.local_image(&id, 2, &jpeg, 1002).is_none());
+
+        let mut animated = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut animated, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_animated(2, 0).unwrap();
+            let mut frames = encoder.write_header().unwrap();
+            frames.write_image_data(&[1, 2, 3]).unwrap();
+            frames.write_image_data(&[3, 2, 1]).unwrap();
+        }
+        for (idx, original) in [
+            rgba_png(2, 1, &[6, 7, 8, 255, 1, 2, 3, 254]).unwrap(),
+            animated,
+            include_bytes!("../tests/images/sample.webp").to_vec(),
+            include_bytes!("../tests/images/sample.jpg").to_vec(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let clip = journal
+                .local_image(&id, idx as u64 + 2, &original, 1003)
+                .unwrap();
+            assert_eq!(decode(clip.image.as_ref().unwrap()), Some(original));
+        }
+    }
+    #[test]
+    fn palette_and_sixteen_bit_pngs_use_actual_pixel_opacity() {
+        for (index, opaque) in [(0, true), (1, false)] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+                encoder.set_color(png::ColorType::Indexed);
+                encoder.set_palette(vec![0, 0, 0, 255, 255, 255]);
+                encoder.set_trns(vec![255, 128]);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&[index])
+                    .unwrap();
+            }
+            assert_eq!(
+                opaque_png_as_jpeg(&STANDARD.encode(bytes)).is_some(),
+                opaque
+            );
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::GrayscaleAlpha);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[0, 0, 255, 254])
+                .unwrap();
+        }
+        assert!(opaque_png_as_jpeg(&STANDARD.encode(bytes)).is_none());
     }
     #[test]
     fn peers_negotiate_common_formats_without_sending_jpeg_to_png_only_builds() -> Result<(), String>
@@ -253,6 +373,7 @@ mod tests {
         .ok_or("PNG")?;
         let dib = to_dib(&original).ok_or("DIB")?;
         let roundtrip = from_dib(&dib).ok_or("PNG roundtrip")?;
+        assert_eq!(mime_type(&roundtrip), Some("image/png"));
         assert_eq!(to_dib(&roundtrip), Some(dib));
         assert_eq!(decode(&encode(&original).ok_or("encode")?), Some(original));
         Ok(())
@@ -277,9 +398,14 @@ mod tests {
         dib[12] = 1;
         dib[14] = 24;
         dib[40..48].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
-        let png = from_dib(&dib).ok_or("DIB")?;
-        let v5 = to_dib(&png).ok_or("PNG")?;
-        assert_eq!(&v5[124..], &[255, 0, 0, 255, 0, 0, 255, 255]);
+        let jpeg = from_dib(&dib).ok_or("DIB")?;
+        assert_eq!(mime_type(&jpeg), Some("image/jpeg"));
+        let v5 = to_dib(&jpeg).ok_or("JPEG")?;
+        // Bottom-up BGRA, allowing for lossy JPEG quantization.
+        assert_eq!(v5.len(), 132);
+        for (actual, expected) in v5[124..].iter().zip([255, 0, 0, 255, 0, 0, 255, 255]) {
+            assert!(actual.abs_diff(expected) < 16);
+        }
         assert!(from_dib(&dib[..47]).is_none());
         Ok(())
     }

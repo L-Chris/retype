@@ -8,6 +8,7 @@ pub const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 // Base64 image plus JSON envelope (text frames still support worst-case escaping).
 pub const MAX_FRAME: usize = MAX_IMAGE.div_ceil(3) * 4 + 512 * 1024;
 pub const TTL_MS: u64 = 600_000;
+const ECHO_WINDOW_MS: u64 = 3_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
@@ -54,6 +55,7 @@ impl Clip {
 pub struct Journal {
     pub latest: Option<Clip>,
     clock: u64,
+    last_content_at: u64,
     seen: BTreeMap<String, u64>,
 }
 impl Journal {
@@ -73,6 +75,7 @@ impl Journal {
         {
             return false;
         }
+        self.last_content_at = now;
         self.latest = Some(clip);
         true
     }
@@ -96,6 +99,34 @@ impl Journal {
         image: Option<String>,
         now: u64,
     ) -> Option<Clip> {
+        // A bridge can write back either the original clipboard representation or
+        // the bytes sent by retype. Both should keep the existing event alive.
+        let is_recent = now.abs_diff(self.last_content_at) <= ECHO_WINDOW_MS;
+        let matches_latest = |image: &Option<String>| {
+            is_recent
+                && self
+                    .latest
+                    .as_ref()
+                    .is_some_and(|last| last.text == text && last.image == *image)
+        };
+        if matches_latest(&image) {
+            self.last_content_at = now;
+            return None;
+        }
+        let image = match image
+            .as_deref()
+            .and_then(crate::clipboard_image::opaque_png_as_jpeg)
+        {
+            Some(jpeg) => {
+                let converted = Some(jpeg);
+                if matches_latest(&converted) {
+                    self.last_content_at = now;
+                    return None;
+                }
+                converted
+            }
+            None => image,
+        };
         let clip = Clip {
             origin: origin.into(),
             seq,
@@ -139,6 +170,27 @@ mod tests {
     use super::*;
     fn png() -> Vec<u8> {
         include_bytes!("../../../assets/logo.png").to_vec()
+    }
+    #[test]
+    fn bridge_rewrites_keep_one_event_until_a_different_copy_or_quiet_period() {
+        let local = "a".repeat(32);
+        let remote = "b".repeat(32);
+        let url = "https://example.org";
+        let mut journal = Journal::default();
+        let mut sender = Journal::default();
+        let original = sender.local(&remote, 1, url.into(), 40_000).unwrap();
+        assert!(journal.accept(original.clone(), 10_000)); // Peer clock is ahead.
+        for time in (10_200..=20_000).step_by(200) {
+            assert!(journal.local(&local, 1, url.into(), time).is_none());
+        }
+        assert_eq!(journal.latest.as_ref(), Some(&original));
+        assert!(journal
+            .local(&local, 1, url.into(), 20_001 + ECHO_WINDOW_MS)
+            .is_some());
+        assert!(journal
+            .local(&local, 2, "different".into(), 23_002)
+            .is_some());
+        assert!(journal.local(&local, 3, url.into(), 23_003).is_some());
     }
     #[test]
     fn images_share_text_ordering_expiry_and_duplicate_rules() -> Result<(), String> {
