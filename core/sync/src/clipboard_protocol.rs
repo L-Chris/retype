@@ -172,13 +172,16 @@ mod tests {
         include_bytes!("../../../assets/logo.png").to_vec()
     }
     #[test]
-    fn bridge_rewrites_keep_one_event_until_a_different_copy_or_quiet_period() {
+    fn bridge_rewrites_keep_one_event_until_a_different_copy_or_quiet_period() -> Result<(), String>
+    {
         let local = "a".repeat(32);
         let remote = "b".repeat(32);
         let url = "https://example.org";
         let mut journal = Journal::default();
         let mut sender = Journal::default();
-        let original = sender.local(&remote, 1, url.into(), 40_000).unwrap();
+        let original = sender
+            .local(&remote, 1, url.into(), 40_000)
+            .ok_or("original event")?;
         assert!(journal.accept(original.clone(), 10_000)); // Peer clock is ahead.
         for time in (10_200..=20_000).step_by(200) {
             assert!(journal.local(&local, 1, url.into(), time).is_none());
@@ -191,6 +194,7 @@ mod tests {
             .local(&local, 2, "different".into(), 23_002)
             .is_some());
         assert!(journal.local(&local, 3, url.into(), 23_003).is_some());
+        Ok(())
     }
     #[test]
     fn images_share_text_ordering_expiry_and_duplicate_rules() -> Result<(), String> {

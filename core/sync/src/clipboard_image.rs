@@ -187,7 +187,12 @@ pub fn from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     let stride = (width * pixel_bytes).div_ceil(4) * 4;
     let pixels = dib.get(offset..offset.checked_add(stride.checked_mul(height)?)?)?;
     // With an explicit alpha mask all 32 bits are pixel data (no row padding).
-    let transparent = alpha && pixels.chunks_exact(4).any(|pixel| pixel[3] != 255);
+    let transparent = alpha
+        && pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 255);
     let use_png = transparent || width > u16::MAX as usize || height > u16::MAX as usize;
     let channels = if use_png { 4 } else { 3 };
     let mut output = vec![0; width * height * channels];
@@ -275,13 +280,15 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn local_copies_convert_only_opaque_static_pngs() {
+    fn local_copies_convert_only_opaque_static_pngs() -> Result<(), Box<dyn std::error::Error>> {
         use crate::clipboard_protocol::Journal;
         let mut journal = Journal::default();
         let id = "a".repeat(32);
-        let opaque = rgba_png(2, 1, &[6, 7, 8, 255, 1, 2, 3, 255]).unwrap();
-        let clip = journal.local_image(&id, 1, &opaque, 1000).unwrap();
-        let jpeg = decode(clip.image.as_ref().unwrap()).unwrap();
+        let opaque = rgba_png(2, 1, &[6, 7, 8, 255, 1, 2, 3, 255]).ok_or("opaque PNG")?;
+        let clip = journal
+            .local_image(&id, 1, &opaque, 1000)
+            .ok_or("opaque image event")?;
+        let jpeg = clip.image.as_deref().and_then(decode).ok_or("JPEG data")?;
         assert_eq!(mime_type(&jpeg), Some("image/jpeg"));
         assert_eq!(dimensions(&jpeg), Some((2, 1)));
         assert!(journal.local_image(&id, 2, &opaque, 1001).is_none());
@@ -291,13 +298,13 @@ mod tests {
         {
             let mut encoder = png::Encoder::new(&mut animated, 1, 1);
             encoder.set_color(png::ColorType::Rgb);
-            encoder.set_animated(2, 0).unwrap();
-            let mut frames = encoder.write_header().unwrap();
-            frames.write_image_data(&[1, 2, 3]).unwrap();
-            frames.write_image_data(&[3, 2, 1]).unwrap();
+            encoder.set_animated(2, 0)?;
+            let mut frames = encoder.write_header()?;
+            frames.write_image_data(&[1, 2, 3])?;
+            frames.write_image_data(&[3, 2, 1])?;
         }
         for (idx, original) in [
-            rgba_png(2, 1, &[6, 7, 8, 255, 1, 2, 3, 254]).unwrap(),
+            rgba_png(2, 1, &[6, 7, 8, 255, 1, 2, 3, 254]).ok_or("translucent PNG")?,
             animated,
             include_bytes!("../tests/images/sample.webp").to_vec(),
             include_bytes!("../tests/images/sample.jpg").to_vec(),
@@ -307,12 +314,14 @@ mod tests {
         {
             let clip = journal
                 .local_image(&id, idx as u64 + 2, &original, 1003)
-                .unwrap();
-            assert_eq!(decode(clip.image.as_ref().unwrap()), Some(original));
+                .ok_or("original image event")?;
+            assert_eq!(clip.image.as_deref().and_then(decode), Some(original));
         }
+        Ok(())
     }
     #[test]
-    fn palette_and_sixteen_bit_pngs_use_actual_pixel_opacity() {
+    fn palette_and_sixteen_bit_pngs_use_actual_pixel_opacity(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         for (index, opaque) in [(0, true), (1, false)] {
             let mut bytes = Vec::new();
             {
@@ -320,11 +329,7 @@ mod tests {
                 encoder.set_color(png::ColorType::Indexed);
                 encoder.set_palette(vec![0, 0, 0, 255, 255, 255]);
                 encoder.set_trns(vec![255, 128]);
-                encoder
-                    .write_header()
-                    .unwrap()
-                    .write_image_data(&[index])
-                    .unwrap();
+                encoder.write_header()?.write_image_data(&[index])?;
             }
             assert_eq!(
                 opaque_png_as_jpeg(&STANDARD.encode(bytes)).is_some(),
@@ -337,12 +342,11 @@ mod tests {
             encoder.set_color(png::ColorType::GrayscaleAlpha);
             encoder.set_depth(png::BitDepth::Sixteen);
             encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(&[0, 0, 255, 254])
-                .unwrap();
+                .write_header()?
+                .write_image_data(&[0, 0, 255, 254])?;
         }
         assert!(opaque_png_as_jpeg(&STANDARD.encode(bytes)).is_none());
+        Ok(())
     }
     #[test]
     fn peers_negotiate_common_formats_without_sending_jpeg_to_png_only_builds() -> Result<(), String>
